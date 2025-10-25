@@ -137,8 +137,10 @@ def first_pass_global_range_from_model(model, args):
 
 
 def second_pass_hist_from_model(model, args, gmin, gmax):
+    """第二遍扫描：从模型计算每层的多个直方图。"""
+    bin_sizes = sorted(list(set([args.bins] + [21, 51, 101, 151, 201, 301, 501])))
     layer_data = defaultdict(lambda: {
-        "samples": [],
+        "histograms": {n: np.zeros(n, dtype=np.int64) for n in bin_sizes},
         "count": 0,
         "sum": 0.0,
         "sum_sq": 0.0,
@@ -156,7 +158,6 @@ def second_pass_hist_from_model(model, args, gmin, gmax):
         if x.numel() == 0:
             continue
         ld = layer_data[key]
-        ld["samples"].append(x)
         ld["count"] += x.numel()
         ld["sum"] += x.sum().item()
         ld["sum_sq"] += (x * x).sum().item()
@@ -169,14 +170,12 @@ def second_pass_hist_from_model(model, args, gmin, gmax):
             ld["max"] = mx
         ld["params"].append(name)
 
-    # 合并每个层的所有采样
-    for k in layer_data:
-        if layer_data[k]["samples"]:
-            layer_data[k]["samples"] = torch.cat(layer_data[k]["samples"]).numpy()
-        else:
-            layer_data[k]["samples"] = np.array([], dtype=np.float32)
+        # 为每个预设的 bin 数量计算直方图
+        for n_bins in bin_sizes:
+            counts = torch.histc(x, bins=n_bins, min=gmin, max=gmax)
+            ld["histograms"][n_bins] += counts.numpy().astype(np.int64)
 
-    return layer_data
+    return layer_data, bin_sizes
 
 
 def first_pass_global_range_from_safetensors(model_dir: str, args):
@@ -209,8 +208,10 @@ def first_pass_global_range_from_safetensors(model_dir: str, args):
 
 
 def second_pass_hist_from_safetensors(files, args, gmin, gmax):
+    """第二遍扫描：从 safetensors 计算每层的多个直方图。"""
+    bin_sizes = sorted(list(set([args.bins] + [21, 51, 101, 151, 201, 301, 501])))
     layer_data = defaultdict(lambda: {
-        "samples": [],
+        "histograms": {n: np.zeros(n, dtype=np.int64) for n in bin_sizes},
         "count": 0,
         "sum": 0.0,
         "sum_sq": 0.0,
@@ -230,7 +231,6 @@ def second_pass_hist_from_safetensors(files, args, gmin, gmax):
             if x.numel() == 0:
                 continue
             ld = layer_data[key]
-            ld["samples"].append(x)
             ld["count"] += x.numel()
             ld["sum"] += x.sum().item()
             ld["sum_sq"] += (x * x).sum().item()
@@ -242,20 +242,16 @@ def second_pass_hist_from_safetensors(files, args, gmin, gmax):
             if mx > ld["max"]:
                 ld["max"] = mx
             ld["params"].append(name)
+
+            for n_bins in bin_sizes:
+                counts = torch.histc(x, bins=n_bins, min=gmin, max=gmax)
+                ld["histograms"][n_bins] += counts.numpy().astype(np.int64)
         del sd
         torch.cuda.empty_cache() if torch.cuda.is_available() else None
-
-    # 合并每个层的所有采样
-    for k in layer_data:
-        if layer_data[k]["samples"]:
-            layer_data[k]["samples"] = torch.cat(layer_data[k]["samples"]).numpy()
-        else:
-            layer_data[k]["samples"] = np.array([], dtype=np.float32)
-
-    return layer_data
+    return layer_data, bin_sizes
 
 
-def build_fig_and_html(layer_data: dict, gmin: float, gmax: float, out_html: str, bins: int, title: str):
+def build_fig_and_html(layer_data: dict, gmin: float, gmax: float, out_html: str, bins: int, title: str, bin_sizes: list):
     # 排序层：layer_0..N，再 others
     keys_layers = sorted([k for k in layer_data.keys() if k.startswith("layer_")],
                          key=lambda s: int(s.split("_")[1]))
@@ -285,7 +281,7 @@ def build_fig_and_html(layer_data: dict, gmin: float, gmax: float, out_html: str
 
     specs = [[{"type": "bar", "colspan": cols}] + [None] * (cols - 1)]
     for _ in range(hist_rows):
-        specs.append([{"type": "histogram"}] * cols)
+        specs.append([{"type": "scatter"}] * cols)
     specs.append([{"type": "table", "colspan": cols}] + [None] * (cols - 1))
 
     subplot_titles = ["Per-layer Std Dev"] + keys_layers + ["Summary"]
@@ -298,67 +294,72 @@ def build_fig_and_html(layer_data: dict, gmin: float, gmax: float, out_html: str
     fig.update_xaxes(title_text="Layer index (others at end)", row=1, col=1)
     fig.update_yaxes(title_text="Std Dev", row=1, col=1)
 
-    # 直方图（各层一个 subplot）
+    # 直方图（各层一个 subplot, 每个 subplot 包含多个 trace，对应不同 bin 数）
+    hist_traces_start_idx = len(fig.data)
     for i, k in enumerate(keys_layers):
         row = 2 + (i // cols)
         col = 1 + (i % cols)
-        fig.add_trace(
-            go.Histogram(
-                x=layer_data[k]["samples"],
-                name=k,
-                histnorm='probability density',
-                showlegend=False,
-                xbins=dict(start=gmin, end=gmax, size=(gmax - gmin) / bins),
-                hovertemplate="range: %%{x}<br>density: %%{y}<extra>%s</extra>" % k
-            ),
-            row=row, col=col
-        )
-        fig.update_xaxes(title_text="Value", row=row, col=col, range=[gmin, gmax])
+        for n_bins in bin_sizes:
+            bin_edges = np.linspace(gmin, gmax, n_bins + 1)
+            bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
+            counts = layer_data[k]["histograms"][n_bins].astype(np.float64)
+            total = counts.sum()
+            density = counts / total if total > 0 else counts
+            fig.add_trace(
+                go.Scatter(
+                    x=bin_centers,
+                    y=density,
+                    mode="lines",
+                    name=f"{k}_{n_bins}bins",
+                    visible=(n_bins == bins),  # 仅默认 bin 数的 trace 可见
+                    showlegend=False,
+                    hovertemplate="x=%%{x:.5f}<br>density=%%{y:.6f}<extra>%s</extra>" % f"{k} ({n_bins} bins)"
+                ),
+                row=row, col=col
+            )
+        fig.update_xaxes(title_text="Value", row=row, col=col)
         fig.update_yaxes(title_text="Density", row=row, col=col)
+    num_hist_traces = len(fig.data) - hist_traces_start_idx
 
     # 最后一行：Summary 表格
     header = ["Layer", "Count", "Min", "Max", "Mean", "Std", "Mean|x|"]
-    # 美化数值
     def fmt(v):
-        if isinstance(v, (int, np.integer)):
-            return str(v)
-        try:
-            return f"{float(v):.6g}"
-        except Exception:
-            return str(v)
-
+        if isinstance(v, (int, np.integer)): return str(v)
+        try: return f"{float(v):.6g}"
+        except Exception: return str(v)
     table_cells = list(map(list, zip(*[[fmt(v) for v in row] for row in summary])))
     fig.add_trace(
-        go.Table(
-            header=dict(values=header, align="left"),
-            cells=dict(values=table_cells, align="left")
-        ),
+        go.Table(header=dict(values=header, align="left"), cells=dict(values=table_cells, align="left")),
         row=total_rows, col=1
     )
 
     # 添加用于控制 bin 数量的 slider
-    min_bins, max_bins, step_bins = 21, 501, 20
-    slider_steps = []
-    for n_bins in range(min_bins, max_bins, step_bins):
-        slider_steps.append(dict(
-            method='restyle',
-            label=str(n_bins),
-            args=['xbins', dict(start=gmin, end=gmax, size=(gmax - gmin) / n_bins)]
-        ))
-
-    active_slider_idx = int((bins - min_bins) / step_bins) if bins >= min_bins else 0
-    if active_slider_idx >= len(slider_steps): active_slider_idx = 0
-
+    try:
+        active_slider_idx = bin_sizes.index(bins)
+    except ValueError:
+        active_slider_idx = 0
+    
     sliders = [dict(
         active=active_slider_idx,
         currentvalue={"prefix": "Number of Bins: "},
         pad={"t": 60},
-        steps=slider_steps,
+        steps=[]
     )]
+    for n_bins_target in bin_sizes:
+        visibility_mask = []
+        for i in range(len(keys_layers)):
+            for n_bins_current in bin_sizes:
+                visibility_mask.append(n_bins_current == n_bins_target)
+        
+        sliders[0]["steps"].append(dict(
+            label=str(n_bins_target),
+            method='restyle',
+            args=['visible', visibility_mask, list(range(hist_traces_start_idx, hist_traces_start_idx + num_hist_traces))]
+        ))
 
     fig.update_layout(
         title=title,
-        height=350 * total_rows,  # 根据行数自适应高度
+        height=350 * total_rows,
         bargap=0.2,
         sliders=sliders
     )
@@ -406,8 +407,8 @@ def main():
     if args.safetensors_only:
         # 直接读 .safetensors
         gmin, gmax, total, files = first_pass_global_range_from_safetensors(args.model, args)
-        layer_data = second_pass_hist_from_safetensors(files, args, gmin, gmax)
-        summary = build_fig_and_html(layer_data, gmin, gmax, args.out, args.bins, title)
+        layer_data, bin_sizes = second_pass_hist_from_safetensors(files, args, gmin, gmax)
+        summary = build_fig_and_html(layer_data, gmin, gmax, args.out, args.bins, title, bin_sizes)
     else:
         # 使用 transformers 加载模型
         if AutoModelForCausalLM is None:
@@ -421,8 +422,8 @@ def main():
         )
         model.eval()
         gmin, gmax, total = first_pass_global_range_from_model(model, args)
-        layer_data = second_pass_hist_from_model(model, args, gmin, gmax)
-        summary = build_fig_and_html(layer_data, gmin, gmax, args.out, args.bins, title)
+        layer_data, bin_sizes = second_pass_hist_from_model(model, args, gmin, gmax)
+        summary = build_fig_and_html(layer_data, gmin, gmax, args.out, args.bins, title, bin_sizes)
 
     # 同时导出一份 JSON 概要（方便后续处理）
     json_out = os.path.splitext(args.out)[0] + ".summary.json"
